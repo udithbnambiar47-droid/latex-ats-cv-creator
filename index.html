@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ATS CV Optimizer</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --bg:#f6f7f9; --card:#fff; --text:#171a21; --muted:#5c6472; --line:#dde1e8;
+    --accent:#2451d6; --good:#137a45; --warn:#8a5a00; --bad:#b3261e;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#101217; --card:#191c23; --text:#eceef2; --muted:#a3abba; --line:#2e333f;
+            --accent:#7c9cff; --good:#57c98a; --warn:#e6b450; --bad:#ff8a80; }
+  }
+  * { box-sizing:border-box }
+  [hidden] { display:none !important }
+  body { margin:0; background:var(--bg); color:var(--text);
+         font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif }
+  main { max-width:760px; margin:0 auto; padding:40px 16px 64px }
+  h1 { font-size:1.8rem; margin:0 0 4px } h2 { font-size:1.1rem; margin:0 0 12px }
+  p { margin:0 0 12px } .muted { color:var(--muted); font-size:.9rem }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px;
+          padding:20px; margin-top:20px }
+  label { display:block; font-weight:600; margin:16px 0 6px }
+  label:first-of-type { margin-top:0 }
+  input[type=file], textarea { width:100%; padding:10px 12px; border:1px solid var(--line);
+    border-radius:8px; background:transparent; color:inherit; font:inherit }
+  textarea { resize:vertical }
+  button, .button { display:inline-block; width:100%; margin-top:18px; padding:13px; border:0;
+    border-radius:8px; background:var(--accent); color:var(--card); font:inherit; font-weight:600;
+    text-align:center; text-decoration:none; cursor:pointer }
+  button:disabled { opacity:.6; cursor:progress }
+  :focus-visible { outline:3px solid var(--accent); outline-offset:2px }
+  .error { color:var(--bad); border-color:var(--bad) }
+  .scores { display:grid; grid-template-columns:1fr 1fr; gap:16px }
+  .score strong { display:block; font-size:2.4rem; line-height:1.2 }
+  meter { width:100%; height:14px }
+  .chips { display:flex; flex-wrap:wrap; gap:8px; margin:0 0 14px; padding:0; list-style:none }
+  .chips li { border:1px solid var(--line); border-radius:999px; padding:2px 12px; font-size:.9rem }
+  .chips.missing li { border-color:var(--warn); color:var(--warn) }
+  .chips.matched li { border-color:var(--good); color:var(--good) }
+  ul.notes { margin:0 0 12px; padding-left:20px }
+  summary { cursor:pointer; font-weight:600 }
+</style>
+</head>
+<body>
+<main>
+  <h1>ATS CV Optimizer</h1>
+  <p class="muted">Upload your CV and a job description. Get a match score and an improved CV.</p>
+
+  <form id="form" class="card">
+    <label for="cv">Your CV (PDF, up to 4 MB)</label>
+    <input id="cv" name="cv" type="file" accept="application/pdf,.pdf" required>
+
+    <label for="jd">Job description</label>
+    <textarea id="jd" name="job_description" rows="10" minlength="100" maxlength="15000" required
+      placeholder="Paste the full job description"></textarea>
+
+    <label for="details">True details missing from your CV (optional)</label>
+    <textarea id="details" name="details" rows="3" maxlength="4000"
+      placeholder="Example: At Acme I deployed services with Docker. The report tool had 200 users."></textarea>
+    <p class="muted">Only skills and numbers found in your CV or written here will be used.</p>
+
+    <button id="submit" type="submit">Check score and optimize</button>
+    <p class="muted" style="margin:12px 0 0">Your CV and the job description are sent to
+      Google's Gemini API. On Google's free tier they may be used to improve Google's products
+      and may be read by human reviewers. This site does not save them.</p>
+  </form>
+
+  <div id="status" class="card" role="status" aria-live="polite" hidden></div>
+
+  <section id="results" hidden>
+    <div class="card">
+      <div class="scores">
+        <div class="score"><span>Before</span><strong id="before"></strong>
+          <meter id="before-meter" min="0" max="100" low="60" high="80" optimum="100"></meter></div>
+        <div class="score"><span>After</span><strong id="after"></strong>
+          <meter id="after-meter" min="0" max="100" low="60" high="80" optimum="100"></meter></div>
+      </div>
+      <p id="verdict"></p>
+      <p class="muted">An estimate (60% keyword match, 40% AI rating). Real ATS products differ.</p>
+      <a id="download" class="button">Download optimized CV (PDF)</a>
+      <p class="muted" style="margin:10px 0 0">Read every line before you send it.</p>
+    </div>
+
+    <div class="card">
+      <h2>Missing keywords in your original CV</h2>
+      <p class="muted">Required</p><ul id="missing-required" class="chips missing"></ul>
+      <p class="muted">Nice to have</p><ul id="missing-preferred" class="chips missing"></ul>
+      <h2>Still missing after optimizing</h2><ul id="still-missing" class="chips missing"></ul>
+      <h2>Matched now</h2><ul id="matched" class="chips matched"></ul>
+    </div>
+
+    <div class="card">
+      <h2>What would raise your score</h2><ul id="gaps" class="notes"></ul>
+      <div id="questions-box"><h2>Answer these in the details box, then run again</h2>
+        <ul id="questions" class="notes"></ul></div>
+      <div id="warnings-box"><h2>Please check</h2><ul id="warnings" class="notes"></ul></div>
+      <details id="blocked-box"><summary>Unsupported AI changes that were blocked</summary>
+        <ul id="blocked" class="notes"></ul></details>
+    </div>
+  </section>
+</main>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+  let downloadUrl = null;
+
+  // textContent only: nothing from the server or the CV is parsed as HTML.
+  function fill(id, items) {
+    $(id).replaceChildren(...(items.length ? items : ["None"]).map((text) => {
+      const li = document.createElement("li");
+      li.textContent = text;
+      return li;
+    }));
+  }
+
+  function showStatus(message, isError) {
+    const box = $("status");
+    box.textContent = message;
+    box.classList.toggle("error", Boolean(isError));
+    box.hidden = !message;
+  }
+
+  function showResults(data) {
+    const { before, after } = data;
+    for (const [name, report] of [["before", before], ["after", after]]) {
+      $(name).textContent = `${report.score} / 100`;
+      $(`${name}-meter`).value = report.score;
+    }
+    $("verdict").textContent = after.score > data.target
+      ? "Your optimized CV scores above 80."
+      : `Scored ${after.score}, not above 80. Nothing was invented to close the gap. ` +
+        `With the experience shown, the highest possible score is ${data.ceiling}.`;
+    fill("missing-required", before.missing_required);
+    fill("missing-preferred", before.missing_preferred);
+    fill("still-missing", [...after.missing_required, ...after.missing_preferred]);
+    fill("matched", after.matched);
+    fill("gaps", after.gaps);
+    for (const key of ["questions", "warnings", "blocked"]) {
+      fill(key, data[key]);
+      $(`${key}-box`).hidden = data[key].length === 0;
+    }
+
+    const bytes = Uint8Array.from(atob(data.pdf_base64), (c) => c.charCodeAt(0));
+    if (downloadUrl) URL.revokeObjectURL(downloadUrl);
+    downloadUrl = URL.createObjectURL(new Blob([bytes], { type: "application/pdf" }));
+    $("download").href = downloadUrl;
+    $("download").download = data.filename;
+    $("results").hidden = false;
+    $("results").scrollIntoView({ behavior: "smooth" });
+  }
+
+  async function request(url, options) {
+    const response = await fetch(url, options);
+    // A platform timeout or size error is not JSON.
+    const data = await response.json().catch(() => null);
+    if (!response.ok || !data) {
+      throw new Error(data?.error || `The server could not finish (error ${response.status}). Please try again.`);
+    }
+    return data;
+  }
+
+  $("form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const file = $("cv").files[0];
+    if (file.size > 4_000_000) return showStatus("The PDF is larger than 4 MB.", true);
+
+    const body = new FormData($("form"));
+    const button = $("submit");
+    button.disabled = true;
+    $("results").hidden = true;
+    const started = Date.now();
+    let stage = "Step 1 of 2: reading and scoring your CV.";
+    const tick = () => showStatus(`${stage} (${Math.round((Date.now() - started) / 1000)}s)`);
+    tick();
+    const timer = setInterval(tick, 1000);
+    try {
+      const first = await request("/api/analyze", { method: "POST", body });
+      stage = `Your current score is ${first.before.score} / 100. Step 2 of 2: rewriting your CV.`;
+      tick();
+      const data = await request("/api/optimize", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ state: first.state, details: $("details").value }),
+      });
+      showStatus("");
+      showResults(data);
+    } catch (error) {
+      const message = error instanceof TypeError
+        ? "Network problem. Check your connection and try again." : error.message;
+      showStatus(`${stage} Failed: ${message}`, true);
+    } finally {
+      clearInterval(timer);
+      button.disabled = false;
+    }
+  });
+</script>
+</body>
+</html>
