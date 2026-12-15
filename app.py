@@ -19,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as CallTimeout
 from pathlib import Path
 from typing import Literal, TypeVar
+from urllib.parse import quote
 from xml.sax.saxutils import escape, quoteattr
 
 from dotenv import load_dotenv
@@ -563,6 +564,147 @@ def render_pdf(cv: CV) -> tuple[bytes, set[str]]:
 
 
 # ---------------------------------------------------------------------------
+# LaTeX output: the same CV as a .tex file (compile with pdflatex, e.g. Overleaf)
+# ---------------------------------------------------------------------------
+
+_TEX_SPECIAL = {
+    "\\": r"\textbackslash{}", "&": r"\&", "%": r"\%", "$": r"\$", "#": r"\#",
+    "_": r"\_", "{": r"\{", "}": r"\}", "~": r"\textasciitilde{}",
+    "^": r"\textasciicircum{}", "<": r"\textless{}", ">": r"\textgreater{}",
+    "|": r"\textbar{}", '"': r"\textquotedbl{}", "`": r"\textasciigrave{}",
+    "[": "{[}", "]": "{]}",  # "[" after \item would be read as an option
+}
+_TEX_UNICODE = {
+    "\u2018": "`", "\u2019": "'", "\u201c": "``", "\u201d": "''", "\u2013": "--",
+    "\u2014": "---", "\u2022": r"\textbullet{}", "\u2026": r"\ldots{}", "\u20ac": r"\texteuro{}",
+}
+_TEX_PREAMBLE = r"""% Compile with pdfLaTeX.
+\documentclass[11pt,a4paper]{article}
+\usepackage{cmap}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\input{glyphtounicode}
+\pdfgentounicode=1
+\usepackage{charter}
+\usepackage{textcomp}
+\usepackage[margin=0.6in]{geometry}
+\usepackage{titlesec}
+\usepackage{enumitem}
+\usepackage[hidelinks,bookmarks=false]{hyperref}
+\pagestyle{empty}
+\setlength{\parindent}{0pt}
+\raggedright
+\urlstyle{same}
+\hyphenpenalty=10000
+\exhyphenpenalty=10000
+\emergencystretch=3em
+\titleformat{\section}{\large\bfseries}{}{0pt}{\MakeUppercase}[\titlerule]
+\titlespacing*{\section}{0pt}{9pt}{5pt}
+\setlist[itemize]{leftmargin=1.4em, label=\textbullet, itemsep=1pt, parsep=0pt, topsep=2pt, partopsep=0pt}
+\newcommand{\entryline}[2]{#1\hfill #2\par}
+\begin{document}
+"""
+
+
+def tex(value: str) -> str:
+    """Escape user text for LaTeX. Each character is translated exactly once."""
+    value = " ".join(str(value).split())
+    out = []
+    for i, char in enumerate(value):
+        char = _REPLACE.get(char, char) if char not in _TEX_UNICODE else char
+        if char in _TEX_SPECIAL:
+            out.append(_TEX_SPECIAL[char])
+        elif char in _TEX_UNICODE:
+            out.append(_TEX_UNICODE[char])
+        elif char in "-,'" and value[i + 1:i + 2] == char:
+            out.append(char + "{}")  # keep "--" from becoming a dash
+        else:
+            try:
+                char.encode("cp1252")
+            except UnicodeEncodeError:
+                char = unicodedata.normalize("NFKD", char).encode("ascii", "ignore").decode()
+            out.append("".join(_TEX_SPECIAL.get(c, c) for c in char if c.isprintable()))
+    return "".join(out)
+
+
+def tex_link(url: str, label: str = "") -> str:
+    url = url.strip().replace(" ", "")
+    if not url:
+        return ""
+    label = label or re.sub(r"^(mailto:|https?://)(www\.)?", "", url, flags=re.I).rstrip("/")
+    if not re.match(r"^(https?://|mailto:)", url, re.I):
+        url = "https://" + url
+    url = quote(url, safe=":/?#[]@!$&'()*+,;=-._~%")
+    url = url.replace("%", r"\%").replace("#", r"\#").replace("&", r"\&")
+    return rf"\href{{{url}}}{{{tex(label)}}}"
+
+
+def render_latex(cv: CV) -> str:
+    out: list[str] = []
+    add = out.append
+
+    def items(values: list[str]) -> None:
+        values = [v for v in (tex(v) for v in values) if v]
+        if values:  # an empty itemize is a LaTeX error
+            add(r"\begin{itemize}")
+            out.extend(rf"  \item {v}" for v in values)
+            add(r"\end{itemize}")
+
+    def joined(*parts: str) -> str:
+        return r" \textbar{} ".join(tex(p) for p in parts if p.strip())
+
+    def entry(left: str, right: str, style: str) -> None:
+        if left or right:
+            left = rf"\{style}{{{left}}}" if left else ""
+            add(rf"\entryline{{{left}}}{{{right}}}")
+
+    p = cv.personal
+    contact = [tex(p.phone),
+               tex_link("mailto:" + p.email.strip(), p.email.strip()) if p.email.strip() else "",
+               tex_link(p.linkedin), tex_link(p.github), tex(p.location)]
+    add(r"\begin{center}")
+    add(rf"  {{\Huge\bfseries {tex(p.name)}}}\par")
+    if any(contact):
+        add(r"  \vspace{4pt}\small")
+        add("  " + " \\textbar{}\n  ".join(rf"\mbox{{{c}}}" for c in contact if c) + r"\par")
+    add(r"\end{center}")
+
+    if cv.summary.strip():
+        add(r"\section{Professional Summary}")
+        add(tex(cv.summary) + r"\par")
+    if cv.skills:
+        add(r"\section{Technical Skills}")
+        for group in cv.skills:
+            label = rf"\textbf{{{tex(group.category)}:}} " if group.category.strip() else ""
+            add(label + tex(group.items) + r"\par")
+    if cv.experience:
+        add(r"\section{Work Experience}")
+        for role in cv.experience:
+            entry(tex(role.title), tex(" - ".join(x for x in (role.start, role.end) if x)), "textbf")
+            entry(tex(role.company), tex(role.location), "textit")
+            items(role.bullets)
+            add(r"\vspace{4pt}")
+    if cv.projects:
+        add(r"\section{Projects}")
+        for project in cv.projects:
+            add(rf"\textbf{{{joined(project.title, project.tech)}}}\par")
+            if project.link.strip():
+                add(tex_link(project.link) + r"\par")
+            items(project.bullets)
+            add(r"\vspace{4pt}")
+    if cv.education:
+        add(r"\section{Education}")
+        for edu in cv.education:
+            entry(tex(edu.institution), tex(edu.location), "textbf")
+            entry(joined(edu.degree, edu.score), tex(edu.year), "textit")
+    for extra in cv.other_sections:
+        if extra.lines:
+            add(rf"\section{{{tex(extra.heading)}}}")
+            items(extra.lines)
+    return _TEX_PREAMBLE + "\n".join(out) + "\n\\end{document}\n"
+
+
+# ---------------------------------------------------------------------------
 # The pipeline, in two requests so that each fits inside the function limit
 # ---------------------------------------------------------------------------
 
@@ -650,6 +792,7 @@ def optimize(state: State, details: str, llm=None) -> dict:
         "questions": rewrite.metric_questions[:5],
         "filename": f"{stem}_Optimized_CV.pdf",
         "pdf_base64": base64.b64encode(new_pdf).decode(),
+        "latex": render_latex(cv),
     }
 
 
@@ -681,7 +824,7 @@ async def security_headers(request: Request, call_next):
     response.headers.update({
         "Content-Security-Policy": "default-src 'self'; script-src 'unsafe-inline'; "
                                    "style-src 'unsafe-inline'; img-src 'self' data:; "
-                                   "frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+                                   "frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://www.overleaf.com",
         "X-Content-Type-Options": "nosniff",
         "Referrer-Policy": "no-referrer",
         "Cache-Control": "no-store",
