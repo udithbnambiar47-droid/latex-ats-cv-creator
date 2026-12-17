@@ -14,14 +14,19 @@ import logging
 import os
 import re
 import time
+import math
+import shutil
+import subprocess
+import tempfile
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as CallTimeout
 from pathlib import Path
-from typing import Literal, TypeVar
+from typing import Literal, NamedTuple, TypeVar
 from urllib.parse import quote
 from xml.sax.saxutils import escape, quoteattr
 
+import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
@@ -47,6 +52,12 @@ MAX_NOTES_CHARS = 4_000
 MAX_CV_CHARS = 30_000
 TIME_BUDGET_S = 270  # stay inside the 300 s function limit
 RATE_LIMIT, RATE_WINDOW_S = 10, 600  # per IP and instance; one CV is 2 requests
+# Jake's template is US Letter. Set CV_PAPER=a4paper for A4.
+PAPER = "a4paper" if os.environ.get("CV_PAPER", "").strip() == "a4paper" else "letterpaper"
+# Used only when pdflatex is not installed on the server (for example on Vercel).
+# Set LATEX_API_URL=off to disable it, or point it at your own latex-on-http server.
+LATEX_API_URL = (os.environ.get("LATEX_API_URL") or "https://latex.ytotech.com/builds/sync").strip()
+LATEX_TIMEOUT_S = 45
 
 log = logging.getLogger("cv-ats")
 BASE_DIR = Path(__file__).resolve().parent
@@ -364,20 +375,25 @@ def split_items(items: str) -> list[str]:
 
 
 class Guard:
-    def __init__(self, keywords: list[Keyword], cv_text: str, details: str):
+    def __init__(self, keywords: list[Keyword], cv_text: str, details: str, confirmed=()):
         self.keywords = keywords
         self.details = details
         self.evidence = f"{cv_text}\n{details}"
-        self.supported = {k.term for k in keywords if has_keyword(self.evidence, k)}
+        # Found in the CV or in the user's details: may be used anywhere.
+        self.proven = {k.term for k in keywords if has_keyword(self.evidence, k)}
+        # Ticked by the user: Skills and Summary only, never inside a specific job.
+        ticked = set(confirmed)
+        self.confirmed = {k.term for k in keywords if k.term in ticked} - self.proven
+        self.supported = self.proven | self.confirmed
         self.blocked: list[str] = []
 
-    def problem(self, text: str, numbers_from: str) -> str:
+    def problem(self, text: str, numbers_from: str, allowed: set[str]) -> str:
         """Why `text` is rejected, or "" if it is acceptable."""
         for k in self.keywords:
-            if k.term not in self.supported and has_keyword(text, k):
+            if k.term not in allowed and has_keyword(text, k):
                 return f'claimed "{k.term}" without evidence'
         safe = numbers_in(f"{numbers_from}\n{self.details}")
-        for term in self.supported:  # the "3" in "S3" is not a metric
+        for term in allowed:  # the "3" in "S3" is not a metric
             safe |= numbers_in(term)
         invented = numbers_in(text) - safe
         return f"added the number {', '.join(sorted(invented))}" if invented else ""
@@ -386,7 +402,7 @@ class Guard:
         result = []
         for i in range(max(len(old), min(len(new), len(old) + 2))):
             proposal = plain(new[i]) if i < len(new) else ""
-            reason = self.problem(proposal, "\n".join(old)) if proposal else "empty"
+            reason = self.problem(proposal, "\n".join(old), self.proven) if proposal else "empty"
             if not reason:
                 result.append(proposal)
                 continue
@@ -432,7 +448,7 @@ def merge(original: CV, rewrite: Rewrite, guard: Guard) -> CV:
     cv = original.model_copy(deep=True)
     summary = plain(rewrite.summary)
     if summary:
-        reason = guard.problem(summary, guard.evidence)
+        reason = guard.problem(summary, guard.evidence, guard.supported)
         if reason:
             guard.blocked.append(f"Summary: {reason}")
         else:
@@ -493,9 +509,11 @@ class PdfText:
         return f"<link href={quoteattr(url)}>{self(label)}</link>"
 
 
-def render_pdf(cv: CV) -> tuple[bytes, set[str]]:
+def render_pdf(cv: CV, level: int = 0) -> tuple[bytes, set[str]]:
     text = PdfText()
-    body = ParagraphStyle("body", fontName="Helvetica", fontSize=10, leading=13)
+    size = (10, 9.5, 9, 8.5)[level]
+    margin = (44, 40, 36, 32)[level]
+    body = ParagraphStyle("body", fontName="Helvetica", fontSize=size, leading=size * 1.3)
     bold = ParagraphStyle("bold", body, fontName="Helvetica-Bold", spaceBefore=4)
     bullet = ParagraphStyle("bullet", body, leftIndent=12, bulletIndent=2)
     name = ParagraphStyle("name", body, fontName="Helvetica-Bold", fontSize=20,
@@ -557,14 +575,15 @@ def render_pdf(cv: CV) -> tuple[bytes, set[str]]:
 
     buffer = io.BytesIO()
     SimpleDocTemplate(
-        buffer, pagesize=A4, leftMargin=44, rightMargin=44, topMargin=40, bottomMargin=40,
+        buffer, pagesize=A4, leftMargin=margin, rightMargin=margin, topMargin=margin - 4,
+        bottomMargin=margin - 4,
         title=f"{p.name} - CV", author=p.name,
     ).build(story or [Spacer(1, 1)])
     return buffer.getvalue(), text.dropped
 
 
 # ---------------------------------------------------------------------------
-# LaTeX output: the same CV as a .tex file (compile with pdflatex, e.g. Overleaf)
+# LaTeX output: Jake Gutierrez's resume template (MIT), compiled with pdfLaTeX
 # ---------------------------------------------------------------------------
 
 _TEX_SPECIAL = {
@@ -575,43 +594,109 @@ _TEX_SPECIAL = {
     "[": "{[}", "]": "{]}",  # "[" after \item would be read as an option
 }
 _TEX_UNICODE = {
-    "\u2018": "`", "\u2019": "'", "\u201c": "``", "\u201d": "''", "\u2013": "--",
-    "\u2014": "---", "\u2022": r"\textbullet{}", "\u2026": r"\ldots{}", "\u20ac": r"\texteuro{}",
+    "‘": "`", "’": "'", "“": "``", "”": "''", "–": "--",
+    "—": "---", "•": r"\textbullet{}", "…": r"\ldots{}", "€": r"\texteuro{}",
 }
-_TEX_PREAMBLE = r"""% Compile with pdfLaTeX.
-\documentclass[11pt,a4paper]{article}
+
+# Layout settings from loosest to tightest. The first one that fits one page wins.
+_FIT_LEVELS = [
+    {"pt": 11, "side": 0.5, "top": 0.5, "height": 1.0, "lists": "", "spread": ""},
+    {"pt": 10, "side": 0.5, "top": 0.5, "height": 1.0, "lists": "", "spread": ""},
+    {"pt": 10, "side": 0.55, "top": 0.55, "height": 1.1,
+     "lists": "[itemsep=0pt,topsep=2pt]", "spread": ""},
+    {"pt": 10, "side": 0.6, "top": 0.6, "height": 1.2,
+     "lists": "[itemsep=0pt,topsep=1pt,parsep=0pt]", "spread": r"\linespread{0.97}"},
+]
+
+_JAKE = r"""%-------------------------
+% Resume in LaTeX. Layout: Jake Gutierrez's template (MIT licence)
+% https://github.com/sb2nov/resume   Compile with pdfLaTeX.
+%-------------------------
+\documentclass[__PAPER__,__PT__pt]{article}
+
 \usepackage{cmap}
 \usepackage[T1]{fontenc}
+\usepackage{lmodern}
 \usepackage[utf8]{inputenc}
-\input{glyphtounicode}
-\pdfgentounicode=1
-\usepackage{charter}
 \usepackage{textcomp}
-\usepackage[margin=0.6in]{geometry}
+\usepackage{latexsym}
+\usepackage[empty]{fullpage}
 \usepackage{titlesec}
+\usepackage[usenames,dvipsnames]{color}
 \usepackage{enumitem}
-\usepackage[hidelinks,bookmarks=false]{hyperref}
-\pagestyle{empty}
-\setlength{\parindent}{0pt}
-\raggedright
+\usepackage[hidelinks]{hyperref}
+\usepackage{fancyhdr}
+\usepackage[english]{babel}
+\usepackage{tabularx}
+\input{glyphtounicode}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyfoot{}
+\renewcommand{\headrulewidth}{0pt}
+\renewcommand{\footrulewidth}{0pt}
+
+% Margins
+\addtolength{\oddsidemargin}{-__SIDE__in}
+\addtolength{\evensidemargin}{-__SIDE__in}
+\addtolength{\textwidth}{__WIDTH__in}
+\addtolength{\topmargin}{-__TOP__in}
+\addtolength{\textheight}{__HEIGHT__in}
+__SPREAD__
+
 \urlstyle{same}
-\hyphenpenalty=10000
-\exhyphenpenalty=10000
-\emergencystretch=3em
-\titleformat{\section}{\large\bfseries}{}{0pt}{\MakeUppercase}[\titlerule]
-\titlespacing*{\section}{0pt}{9pt}{5pt}
-\setlist[itemize]{leftmargin=1.4em, label=\textbullet, itemsep=1pt, parsep=0pt, topsep=2pt, partopsep=0pt}
-\newcommand{\entryline}[2]{#1\hfill #2\par}
+\raggedbottom
+\raggedright
+\setlength{\tabcolsep}{0in}
+
+\titleformat{\section}{
+  \vspace{-4pt}\scshape\raggedright\large
+}{}{0em}{}[\color{black}\titlerule \vspace{-5pt}]
+
+% Make the PDF machine readable
+\pdfgentounicode=1
+\hypersetup{pdftitle={__TITLE__ - CV}, pdfauthor={__TITLE__}}
+
+\newcommand{\resumeItem}[1]{
+  \item\small{
+    {#1 \vspace{-2pt}}
+  }
+}
+
+% The left column wraps instead of running into the right one.
+\newcommand{\resumeSubheading}[4]{
+  \vspace{-2pt}\item
+    \begin{tabular*}{0.97\textwidth}[t]{@{}>{\raggedright\arraybackslash}p{0.66\textwidth}@{\extracolsep{\fill}}r@{}}
+      \textbf{#1} & #2 \\
+      \textit{\small#3} & \textit{\small #4} \\
+    \end{tabular*}\vspace{-7pt}
+}
+
+\newcommand{\resumeProjectHeading}[2]{
+    \item
+    \begin{tabular*}{0.97\textwidth}{@{}>{\raggedright\arraybackslash}p{0.8\textwidth}@{\extracolsep{\fill}}r@{}}
+      \small#1 & #2 \\
+    \end{tabular*}\vspace{-7pt}
+}
+
+\renewcommand\labelitemii{$\vcenter{\hbox{\tiny$\bullet$}}$}
+
+\newcommand{\resumeSubHeadingListStart}{\begin{itemize}[leftmargin=0.15in, label={}]}
+\newcommand{\resumeSubHeadingListEnd}{\end{itemize}}
+\newcommand{\resumeItemListStart}{\begin{itemize}__LISTS__}
+\newcommand{\resumeItemListEnd}{\end{itemize}\vspace{-5pt}}
+
 \begin{document}
 """
 
 
-def tex(value: str) -> str:
+def tex(value: object) -> str:
     """Escape user text for LaTeX. Each character is translated exactly once."""
-    value = " ".join(str(value).split())
+    value = " ".join(str(value or "").split())
     out = []
     for i, char in enumerate(value):
-        char = _REPLACE.get(char, char) if char not in _TEX_UNICODE else char
+        if char not in _TEX_UNICODE:
+            char = _REPLACE.get(char, char)
         if char in _TEX_SPECIAL:
             out.append(_TEX_SPECIAL[char])
         elif char in _TEX_UNICODE:
@@ -633,75 +718,271 @@ def tex_link(url: str, label: str = "") -> str:
         return ""
     label = label or re.sub(r"^(mailto:|https?://)(www\.)?", "", url, flags=re.I).rstrip("/")
     if not re.match(r"^(https?://|mailto:)", url, re.I):
-        url = "https://" + url
+        url = "https://" + url  # also neutralises javascript: and file: links
     url = quote(url, safe=":/?#[]@!$&'()*+,;=-._~%")
     url = url.replace("%", r"\%").replace("#", r"\#").replace("&", r"\&")
-    return rf"\href{{{url}}}{{{tex(label)}}}"
+    return rf"\href{{{url}}}{{\underline{{{tex(label)}}}}}"
 
 
-def render_latex(cv: CV) -> str:
+def render_latex(cv: CV, level: int = 0) -> str:
+    """The CV in Jake's layout. `level` picks a tighter layout (see _FIT_LEVELS)."""
+    cfg = _FIT_LEVELS[level]
+    title = re.sub(r"[^A-Za-z0-9 .'-]", "", cv.personal.name).strip() or "CV"
+    head = (_JAKE.replace("__PAPER__", PAPER).replace("__PT__", str(cfg["pt"]))
+            .replace("__SIDE__", f"{cfg['side']:g}").replace("__WIDTH__", f"{2 * cfg['side']:g}")
+            .replace("__TOP__", f"{cfg['top']:g}").replace("__HEIGHT__", f"{cfg['height']:g}")
+            .replace("__SPREAD__", cfg["spread"]).replace("__LISTS__", cfg["lists"])
+            .replace("__TITLE__", title))
     out: list[str] = []
     add = out.append
 
     def items(values: list[str]) -> None:
-        values = [v for v in (tex(v) for v in values) if v]
+        values = [v for v in map(tex, values) if v]
         if values:  # an empty itemize is a LaTeX error
-            add(r"\begin{itemize}")
-            out.extend(rf"  \item {v}" for v in values)
-            add(r"\end{itemize}")
+            add(r"      \resumeItemListStart")
+            out.extend(rf"        \resumeItem{{{v}}}" for v in values)
+            add(r"      \resumeItemListEnd")
 
-    def joined(*parts: str) -> str:
-        return r" \textbar{} ".join(tex(p) for p in parts if p.strip())
-
-    def entry(left: str, right: str, style: str) -> None:
-        if left or right:
-            left = rf"\{style}{{{left}}}" if left else ""
-            add(rf"\entryline{{{left}}}{{{right}}}")
+    def plain_block(lines: list[str]) -> None:
+        add(r" \begin{itemize}[leftmargin=0.15in, label={}]")
+        add(r"    \small{\item{")
+        add(" \\\\\n".join("     " + line for line in lines))
+        add(r"    }}")
+        add(r" \end{itemize}")
 
     p = cv.personal
-    contact = [tex(p.phone),
-               tex_link("mailto:" + p.email.strip(), p.email.strip()) if p.email.strip() else "",
-               tex_link(p.linkedin), tex_link(p.github), tex(p.location)]
+    contact = [tex(p.phone)]
+    if p.email.strip():
+        contact.append(tex_link("mailto:" + p.email.strip(), p.email.strip()))
+    contact += [tex_link(p.linkedin), tex_link(p.github), tex(p.location)]
     add(r"\begin{center}")
-    add(rf"  {{\Huge\bfseries {tex(p.name)}}}\par")
-    if any(contact):
-        add(r"  \vspace{4pt}\small")
-        add("  " + " \\textbar{}\n  ".join(rf"\mbox{{{c}}}" for c in contact if c) + r"\par")
+    add(rf"    \textbf{{\Huge \scshape {tex(p.name)}}} \\ \vspace{{1pt}}")
+    contact = [c for c in contact if c]
+    if contact:
+        add(r"    \small " + r" $|$ ".join(rf"\mbox{{{c}}}" for c in contact))
     add(r"\end{center}")
 
     if cv.summary.strip():
-        add(r"\section{Professional Summary}")
-        add(tex(cv.summary) + r"\par")
-    if cv.skills:
-        add(r"\section{Technical Skills}")
-        for group in cv.skills:
-            label = rf"\textbf{{{tex(group.category)}:}} " if group.category.strip() else ""
-            add(label + tex(group.items) + r"\par")
-    if cv.experience:
-        add(r"\section{Work Experience}")
-        for role in cv.experience:
-            entry(tex(role.title), tex(" - ".join(x for x in (role.start, role.end) if x)), "textbf")
-            entry(tex(role.company), tex(role.location), "textit")
-            items(role.bullets)
-            add(r"\vspace{4pt}")
-    if cv.projects:
-        add(r"\section{Projects}")
-        for project in cv.projects:
-            add(rf"\textbf{{{joined(project.title, project.tech)}}}\par")
-            if project.link.strip():
-                add(tex_link(project.link) + r"\par")
-            items(project.bullets)
-            add(r"\vspace{4pt}")
-    if cv.education:
+        add(r"\section{Summary}")
+        plain_block([tex(cv.summary)])
+
+    education = [e for e in cv.education if any(
+        x.strip() for x in (e.degree, e.institution, e.location, e.year, e.score))]
+    if education:
         add(r"\section{Education}")
-        for edu in cv.education:
-            entry(tex(edu.institution), tex(edu.location), "textbf")
-            entry(joined(edu.degree, edu.score), tex(edu.year), "textit")
+        add(r"  \resumeSubHeadingListStart")
+        for e in education:
+            degree = ", ".join(x.strip() for x in (e.degree, e.score) if x.strip())
+            add(r"    \resumeSubheading")
+            add(f"      {{{tex(e.institution)}}}{{{tex(e.location)}}}")
+            add(f"      {{{tex(degree)}}}{{{tex(e.year)}}}")
+        add(r"  \resumeSubHeadingListEnd")
+
+    roles = [r for r in cv.experience if any(
+        x.strip() for x in (r.title, r.company, r.location, r.start, r.end)) or r.bullets]
+    if roles:
+        add(r"\section{Experience}")
+        add(r"  \resumeSubHeadingListStart")
+        for role in roles:
+            dates = " -- ".join(tex(x) for x in (role.start, role.end) if x.strip())
+            add(r"    \resumeSubheading")
+            add(f"      {{{tex(role.title)}}}{{{dates}}}")
+            add(f"      {{{tex(role.company)}}}{{{tex(role.location)}}}")
+            items(role.bullets)
+        add(r"  \resumeSubHeadingListEnd")
+
+    projects = [x for x in cv.projects if x.title.strip() or x.tech.strip() or x.bullets]
+    if projects:
+        add(r"\section{Projects}")
+        add(r"  \resumeSubHeadingListStart")
+        for project in projects:
+            parts = [rf"\textbf{{{tex(project.title)}}}"] if project.title.strip() else []
+            if project.tech.strip():
+                parts.append(rf"\emph{{{tex(project.tech)}}}")
+            if project.link.strip():
+                parts.append(tex_link(project.link))
+            add(r"    \resumeProjectHeading")
+            add("          {" + " $|$ ".join(parts) + "}{}")
+            items(project.bullets)
+        add(r"  \resumeSubHeadingListEnd")
+
+    rows = []
+    for group in cv.skills:
+        if not tex(group.items):
+            continue
+        label = rf"\textbf{{{tex(group.category)}}}{{: {tex(group.items)}}}"
+        rows.append(label if group.category.strip() else tex(group.items))
+    if rows:
+        add(r"\section{Technical Skills}")
+        plain_block(rows)
+
     for extra in cv.other_sections:
-        if extra.lines:
-            add(rf"\section{{{tex(extra.heading)}}}")
+        if any(tex(line) for line in extra.lines):
+            add(rf"\section{{{tex(extra.heading) or 'Additional'}}}")
             items(extra.lines)
-    return _TEX_PREAMBLE + "\n".join(out) + "\n\\end{document}\n"
+
+    return head + "\n".join(out) + "\n\n\\end{document}\n"
+
+
+class LatexError(Exception):
+    """LaTeX could not be compiled. The message is for the server log only."""
+
+
+def latex_mode() -> str:
+    if shutil.which("pdflatex"):
+        return "local"
+    if LATEX_API_URL.lower() not in ("", "off", "none"):
+        return "remote"
+    return "none"
+
+
+def _compile_local(source: str) -> bytes:
+    with tempfile.TemporaryDirectory(prefix="cv_") as tmp:
+        (Path(tmp) / "cv.tex").write_text(source, encoding="utf-8")
+        # "p" = paranoid: TeX may not read or write outside the temp directory.
+        env = {**os.environ, "openin_any": "p", "openout_any": "p"}
+        try:
+            result = subprocess.run(
+                ["pdflatex", "-interaction=nonstopmode", "-halt-on-error",
+                 "-no-shell-escape", "cv.tex"],
+                cwd=tmp, env=env, capture_output=True, timeout=LATEX_TIMEOUT_S, check=False)
+        except subprocess.TimeoutExpired as exc:
+            raise LatexError("pdflatex timed out") from exc
+        pdf = Path(tmp) / "cv.pdf"
+        if result.returncode != 0 or not pdf.exists():
+            errors_ = [x for x in result.stdout.decode("utf-8", "replace").splitlines()
+                       if x.startswith("!")]
+            raise LatexError("pdflatex failed: " + " | ".join(errors_[:3]))
+        return pdf.read_bytes()
+
+
+def _compile_remote(source: str) -> bytes:
+    """Compile through an online service that follows the latex-on-http API."""
+    payload = {"compiler": "pdflatex", "resources": [{"main": True, "content": source}],
+               "options": {"compiler": {"halt_on_error": True}}}
+    problem = "no response"
+    for _ in range(2):  # one retry for a busy service
+        try:
+            response = call_within(LATEX_TIMEOUT_S + 5, httpx.post, url=LATEX_API_URL,
+                                   json=payload, timeout=LATEX_TIMEOUT_S)
+        except (CallTimeout, httpx.HTTPError) as exc:
+            problem = type(exc).__name__
+            continue
+        if response.content[:4] == b"%PDF":
+            return response.content
+        problem = f"HTTP {response.status_code}: {response.text[:300]}"
+        if response.status_code < 500:
+            break  # the document itself is the problem, so retrying would not help
+    raise LatexError("compile service failed: " + problem)
+
+
+def compile_latex(source: str) -> bytes:
+    mode = latex_mode()
+    if mode == "local":
+        return _compile_local(source)
+    if mode == "remote":
+        return _compile_remote(source)
+    raise LatexError("no LaTeX compiler is available")
+
+
+# ---------------------------------------------------------------------------
+# One page: loosest layout that fits, then trim the least important bullets
+# ---------------------------------------------------------------------------
+
+class Fit(NamedTuple):
+    pdf: bytes
+    source: str
+    cv: CV
+    level: int
+    trimmed: int
+    pages: int
+
+
+def page_stats(pdf: bytes) -> tuple[int, int]:
+    """(number of pages, number of text lines that spill past page one)."""
+    reader = PdfReader(io.BytesIO(pdf))
+    spill = sum(len((page.extract_text() or "").splitlines()) for page in reader.pages[1:])
+    return len(reader.pages), spill
+
+
+def trim_bullets(cv: CV, need_lines: int) -> int:
+    """Remove the last bullets of the oldest entries until about `need_lines` are saved."""
+    saved = removed = 0
+    for floor in (2, 1):  # keep two bullets per entry if possible, then one
+        while saved < need_lines:
+            entries = [e for e in (*reversed(cv.projects), *reversed(cv.experience))
+                       if len(e.bullets) > floor]
+            if not entries:
+                break
+            text = entries[0].bullets.pop()
+            saved += max(1, math.ceil(len(text) / 100))
+            removed += 1
+    return removed
+
+
+def fit_one_page(cv: CV, build, last_level: int, deadline: float) -> Fit:
+    """build(cv, level) -> (pdf, source). Never drops an employer, title or degree."""
+
+    def attempt(current: CV, level: int):
+        pdf, source = build(current, level)
+        pages, spill = page_stats(pdf)
+        return pdf, source, pages, spill
+
+    pdf, source, pages, spill = attempt(cv, 0)
+    if pages <= 1:
+        return Fit(pdf, source, cv, 0, 0, pages)
+    pdf, source, pages, spill = attempt(cv, last_level)
+    if pages <= 1:  # find the loosest level in between that still fits
+        best, lo, hi = (pdf, source, last_level), 1, last_level - 1
+        while lo <= hi and time.monotonic() < deadline:
+            mid = (lo + hi) // 2
+            p, s, n, _ = attempt(cv, mid)
+            if n <= 1:
+                best, hi = (p, s, mid), mid - 1
+            else:
+                lo = mid + 1
+        return Fit(best[0], best[1], cv, best[2], 0, 1)
+
+    work, trimmed = cv.model_copy(deep=True), 0
+    for _ in range(4):
+        if time.monotonic() > deadline:
+            break
+        removed = trim_bullets(work, max(spill, 1))
+        if not removed:
+            break
+        trimmed += removed
+        pdf, source, pages, spill = attempt(work, last_level)
+        if pages <= 1:
+            break
+    return Fit(pdf, source, work, last_level, trimmed, pages)
+
+
+def build_documents(cv: CV, deadline: float) -> tuple[Fit, str, list[str]]:
+    """The PDF and .tex for a CV. Returns (fit, "latex" or "fallback", warnings)."""
+    warnings: list[str] = []
+
+    def latex_build(current: CV, level: int):
+        source = render_latex(current, level)
+        return compile_latex(source), source
+
+    try:
+        fit, engine = fit_one_page(cv, latex_build, len(_FIT_LEVELS) - 1, deadline), "latex"
+    except LatexError as exc:
+        log.warning("LaTeX compile failed: %s", str(exc)[:400])
+        engine = "fallback"
+        fit = fit_one_page(
+            cv, lambda c, level: (render_pdf(c, level)[0], render_latex(c, 2)), 3, deadline)
+        warnings.append("LaTeX could not be compiled on this server, so this PDF uses a simple "
+                        "fallback layout and is NOT made with LaTeX. The .tex file and the "
+                        "Overleaf button give the LaTeX version, but its page count is unchecked.")
+    if fit.trimmed:
+        warnings.append(f"To fit one page, {fit.trimmed} lower-priority bullet point"
+                        f"{'s were' if fit.trimmed > 1 else ' was'} removed from the end of "
+                        "your older roles and projects. Nothing else was dropped.")
+    if fit.pages > 1:
+        warnings.append(f"The CV still takes {fit.pages} pages. Shorten the text in your "
+                        "details or original CV and try again.")
+    return fit, engine, warnings
 
 
 # ---------------------------------------------------------------------------
@@ -721,6 +1002,7 @@ class State(BaseModel):
 class OptimizeRequest(BaseModel):
     state: State
     details: str = Field("", max_length=MAX_NOTES_CHARS)
+    confirmed: list[str] = Field(default_factory=list, max_length=30)
 
 
 def analyze(pdf: bytes, jd: str, llm=None) -> dict:
@@ -740,36 +1022,53 @@ def analyze(pdf: bytes, jd: str, llm=None) -> dict:
     if not cv.personal.name.strip():
         raise UserError("Could not find a name in this PDF. Is it a CV?")
     state = State(jd=jd, cv_text=cv_text, keywords=keywords, cv=cv, rubric=rubric)
-    return {"before": build_report(rubric, cv_text, keywords), "state": state.model_dump()}
+    before = build_report(rubric, cv_text, keywords)
+    found = set(before["matched"])
+    return {
+        "before": before,
+        # The page lets the user tick missing skills they genuinely have.
+        "keywords": [{"term": k.term, "importance": k.importance, "found": k.term in found}
+                     for k in keywords],
+        "state": state.model_dump(),
+    }
 
 
-def optimize(state: State, details: str, llm=None) -> dict:
+def optimize(state: State, details: str, confirmed: list[str] | None = None, llm=None) -> dict:
     llm = llm or Gemini()
     jd, cv_text, keywords, original = state.jd, state.cv_text, state.keywords, state.cv
     before = build_report(state.rubric, cv_text, keywords)
 
-    guard = Guard(keywords, cv_text, details)
+    guard = Guard(keywords, cv_text, details, confirmed or [])
     ceiling = round(60 * coverage(keywords, guard.supported) + 40)
     rewrite = llm.ask(
-        "Rewrite this CV for the job description.\nRules:\n"
+        "Rewrite this CV so that it matches the job description as well as the truth allows.\n"
+        "Rules:\n"
         "1. Never invent employers, titles, degrees, tools, duties or numbers.\n"
         "2. Return each role and project by its zero-based index, with the same "
         "number of bullets in the same order.\n"
-        "3. Start bullets with strong verbs in the Google XYZ form. Use only numbers "
-        "already in that role or in <details>. Without a number, leave it out and "
-        "add a metric_question.\n"
-        "4. Work in the usable keywords only where the described work supports them.\n"
-        "5. Never use a forbidden keyword. Keep it to one or two pages.\n"
-        f"Usable keywords: {sorted(guard.supported)}\n"
+        "3. Rewrite every bullet: strong action verb first, then what was done and its "
+        "result (Google XYZ: accomplished X, measured by Y, by doing Z). Use only numbers "
+        "already in that role or in <details>. Without a number, leave Y out and add a "
+        "metric_question. Keep each bullet under about 180 characters so the CV fits one page.\n"
+        "4. Where the CV already describes the work, use the job description's exact "
+        "wording for it (for example its name for a tool or practice).\n"
+        "5. Usable keywords may appear wherever the work supports them. Skills-only keywords "
+        "may appear only in the summary and the skills. Never use a forbidden keyword.\n"
+        "6. Summary: two sentences tailored to the role, without claiming titles, years or "
+        "employers that the CV does not show.\n"
+        "7. Skills: clear categories, the job's most important keywords first, and every "
+        "usable and skills-only keyword listed.\n"
+        f"Usable keywords: {sorted(guard.proven)}\n"
+        f"Skills-only keywords: {sorted(guard.confirmed)}\n"
         f"Forbidden keywords: {[k.term for k in keywords if k.term not in guard.supported]}\n"
         f"<jd>\n{jd}\n</jd>\n<details>\n{details}\n</details>\n"
         f"<cv_json>\n{original.model_dump_json()}\n</cv_json>", Rewrite, limit=120)
 
-    cv = merge(original, rewrite, guard)
-    new_pdf, dropped = render_pdf(cv)
+    merged = merge(original, rewrite, guard)
+    fit, engine, warnings = build_documents(merged, llm.deadline - 45)
+    cv = fit.cv
     # Score what an ATS would actually read from the file being downloaded.
-    new_text = extract_pdf_text(new_pdf)
-    warnings = []
+    new_text = extract_pdf_text(fit.pdf)
     try:
         rubric = ask_rubric(llm, new_text, jd)
     except UserError:  # do not throw away a finished CV because scoring timed out
@@ -778,6 +1077,7 @@ def optimize(state: State, details: str, llm=None) -> dict:
                         "keyword changes only.")
     after = build_report(rubric, new_text, keywords)
 
+    dropped = render_pdf(cv)[1]
     if dropped:
         warnings.append("These characters could not be printed: " + " ".join(sorted(dropped)))
     squash = lambda s: re.sub(r"\W", "", s).lower()  # noqa: E731
@@ -790,9 +1090,10 @@ def optimize(state: State, details: str, llm=None) -> dict:
         "before": before, "after": after, "target": TARGET_SCORE, "ceiling": ceiling,
         "warnings": warnings, "blocked": guard.blocked,
         "questions": rewrite.metric_questions[:5],
+        "engine": engine, "pages": fit.pages, "trimmed": fit.trimmed,
         "filename": f"{stem}_Optimized_CV.pdf",
-        "pdf_base64": base64.b64encode(new_pdf).decode(),
-        "latex": render_latex(cv),
+        "pdf_base64": base64.b64encode(fit.pdf).decode(),
+        "latex": fit.source,
     }
 
 
@@ -844,7 +1145,7 @@ def home():
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "configured": bool(os.environ.get("GEMINI_API_KEY"))}
+    return {"ok": True, "configured": bool(os.environ.get("GEMINI_API_KEY")), "latex": latex_mode()}
 
 
 def run_safely(step, *args):
@@ -875,4 +1176,6 @@ def analyze_endpoint(  # a plain "def" runs in a thread, so it does not block ot
 @app.post("/api/optimize")
 def optimize_endpoint(request: Request, body: OptimizeRequest):
     check_rate_limit(request)
-    return run_safely(optimize, body.state, body.details.strip())
+    terms = {k.term for k in body.state.keywords}
+    confirmed = [t for t in body.confirmed if t in terms]  # only real keywords
+    return run_safely(optimize, body.state, body.details.strip(), confirmed)
