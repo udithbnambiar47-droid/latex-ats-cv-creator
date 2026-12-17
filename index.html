@@ -31,9 +31,9 @@
   button, .button { display:inline-block; width:100%; margin-top:18px; padding:13px; border:0;
     border-radius:8px; background:var(--accent); color:var(--card); font:inherit; font-weight:600;
     text-align:center; text-decoration:none; cursor:pointer }
-  button:disabled { opacity:.6; cursor:progress }
   .secondary { margin-top:10px; background:transparent; color:var(--accent);
     border:1px solid var(--accent) }
+  button:disabled { opacity:.6; cursor:progress }
   :focus-visible { outline:3px solid var(--accent); outline-offset:2px }
   .error { color:var(--bad); border-color:var(--bad) }
   .scores { display:grid; grid-template-columns:1fr 1fr; gap:16px }
@@ -45,12 +45,19 @@
   .chips.matched li { border-color:var(--good); color:var(--good) }
   ul.notes { margin:0 0 12px; padding-left:20px }
   summary { cursor:pointer; font-weight:600 }
+  .ticks label { display:flex; gap:10px; align-items:center; font-weight:400; margin:6px 0 }
+  .ticks input { width:18px; height:18px; flex:none }
+  .badge { display:inline-block; border-radius:999px; padding:2px 12px; font-size:.9rem;
+    border:1px solid var(--good); color:var(--good); margin:0 0 12px }
+  .badge.warn { border-color:var(--warn); color:var(--warn) }
+  .formula { font-family:ui-monospace,Menlo,Consolas,monospace; font-size:.9rem }
 </style>
 </head>
 <body>
 <main>
   <h1>ATS CV Optimizer</h1>
-  <p class="muted">Upload your CV and a job description. Get a match score and an improved CV.</p>
+  <p class="muted">Upload your CV and a job description. See your match score, then get a
+    one-page LaTeX CV built for the job.</p>
 
   <form id="form" class="card">
     <label for="cv">Your CV (PDF, up to 4 MB)</label>
@@ -60,18 +67,35 @@
     <textarea id="jd" name="job_description" rows="10" minlength="100" maxlength="15000" required
       placeholder="Paste the full job description"></textarea>
 
-    <label for="details">True details missing from your CV (optional)</label>
-    <textarea id="details" name="details" rows="3" maxlength="4000"
-      placeholder="Example: At Acme I deployed services with Docker. The report tool had 200 users."></textarea>
-    <p class="muted">Only skills and numbers found in your CV or written here will be used.</p>
-
-    <button id="submit" type="submit">Check score and optimize</button>
+    <button id="submit" type="submit">Check ATS score</button>
     <p class="muted" style="margin:12px 0 0">Your CV and the job description are sent to
       Google's Gemini API. On Google's free tier they may be used to improve Google's products
       and may be read by human reviewers. This site does not save them.</p>
   </form>
 
   <div id="status" class="card" role="status" aria-live="polite" hidden></div>
+
+  <section id="analysis" hidden>
+    <div class="card">
+      <div class="score"><span>Your current score</span><strong id="now"></strong>
+        <meter id="now-meter" min="0" max="100" low="60" high="80" optimum="100"></meter></div>
+      <h2 style="margin-top:18px">Missing keywords</h2>
+      <p class="muted">Tick only the skills you have really used. A rewrite can only add what
+        is true, so this is the biggest way to raise your score. Ticked skills go into your
+        Skills section and Summary. Unticked ones are never added.</p>
+      <div id="missing-list" class="ticks"></div>
+      <p id="ceiling" style="font-weight:600"></p>
+
+      <label for="details">True details missing from your CV (optional)</label>
+      <textarea id="details" rows="3" maxlength="4000"
+        placeholder="Example: At Acme I deployed services with Docker. The report tool had 200 users."></textarea>
+      <p class="muted">Numbers and skills inside your job bullets come only from your CV or this box.</p>
+
+      <button id="build" type="button">Build optimized one-page CV</button>
+      <p class="muted" style="margin:12px 0 0">The CV is built with LaTeX. If the server has no
+        LaTeX installed, the final text is sent to an online LaTeX compiler to make the PDF.</p>
+    </div>
+  </section>
 
   <section id="results" hidden>
     <div class="card">
@@ -82,17 +106,16 @@
           <meter id="after-meter" min="0" max="100" low="60" high="80" optimum="100"></meter></div>
       </div>
       <p id="verdict"></p>
-      <p class="muted">An estimate (60% keyword match, 40% AI rating). Real ATS products differ.</p>
+      <p id="engine" class="badge"></p>
       <a id="download" class="button">Download optimized CV (PDF)</a>
       <a id="download-tex" class="button secondary">Download LaTeX source (.tex)</a>
       <form action="https://www.overleaf.com/docs" method="post" target="_blank" rel="noopener">
         <textarea name="snip" id="snip" hidden></textarea>
         <input type="hidden" name="engine" value="pdflatex">
-        <button type="submit" class="secondary">Open LaTeX version in Overleaf</button>
+        <button type="submit" class="secondary">Open in Overleaf to edit</button>
       </form>
-      <p class="muted" style="margin:10px 0 0">The PDF above is not made with LaTeX. For a
-        LaTeX-typeset PDF, open it in Overleaf, which sends your CV to Overleaf.</p>
-      <p class="muted" style="margin:10px 0 0">Read every line before you send it.</p>
+      <p class="muted" style="margin:10px 0 0">Read every line before you send it. Overleaf
+        receives your CV when you click its button.</p>
     </div>
 
     <div class="card">
@@ -105,19 +128,32 @@
 
     <div class="card">
       <h2>What would raise your score</h2><ul id="gaps" class="notes"></ul>
-      <div id="questions-box"><h2>Answer these in the details box, then run again</h2>
+      <div id="questions-box"><h2>Answer these in the details box above, then rebuild</h2>
         <ul id="questions" class="notes"></ul></div>
       <div id="warnings-box"><h2>Please check</h2><ul id="warnings" class="notes"></ul></div>
       <details id="blocked-box"><summary>Unsupported AI changes that were blocked</summary>
         <ul id="blocked" class="notes"></ul></details>
     </div>
   </section>
+
+  <details class="card">
+    <summary>How is the score calculated?</summary>
+    <p style="margin-top:12px" class="formula">Score = 60 × keyword coverage + 0.4 × quality</p>
+    <p><b>Keyword coverage</b> = points for keywords found ÷ points available. The job
+      description's keywords are found by AI. A required keyword is worth 3 points and a
+      nice-to-have one 1 point. Matching is done by code, on whole words.</p>
+    <p><b>Quality</b> = 0.375 × experience relevance + 0.375 × impact + 0.25 × title fit. The AI
+      rates each from 0 to 100, like a strict recruiter.</p>
+    <p class="muted">Example: 8 of 12 keyword points found gives 40. Ratings of 80, 70 and 80
+      give quality 76.3, which adds 30.5. The score is 71. Before and After use the same
+      keywords, and After is measured on the text of the new PDF. This is an estimate. Real
+      employers' systems differ.</p>
+  </details>
 </main>
 
 <script>
   const $ = (id) => document.getElementById(id);
-  let downloadUrl = null;
-  let texUrl = null;
+  let downloadUrl = null, texUrl = null, analysis = null, built = false;
 
   // textContent only: nothing from the server or the CV is parsed as HTML.
   function fill(id, items) {
@@ -135,6 +171,75 @@
     box.hidden = !message;
   }
 
+  async function request(url, options) {
+    const response = await fetch(url, options);
+    // A platform timeout or size error is not JSON.
+    const data = await response.json().catch(() => null);
+    if (!response.ok || !data) {
+      throw new Error(data?.error || `The server could not finish (error ${response.status}). Please try again.`);
+    }
+    return data;
+  }
+
+  // Runs one step with a live timer and a clear message if it fails.
+  async function run(button, text, job) {
+    button.disabled = true;
+    const started = Date.now();
+    const tick = () => showStatus(`${text} (${Math.round((Date.now() - started) / 1000)}s)`);
+    tick();
+    const timer = setInterval(tick, 1000);
+    try {
+      const result = await job();
+      showStatus("");
+      return result;
+    } catch (error) {
+      const message = error instanceof TypeError
+        ? "Network problem. Check your connection and try again." : error.message;
+      showStatus(`${text} Failed: ${message}`, true);
+      return null;
+    } finally {
+      clearInterval(timer);
+      button.disabled = false;
+    }
+  }
+
+  const weight = (k) => (k.importance === "required" ? 3 : 1);
+  const ticked = () => [...document.querySelectorAll("#missing-list input:checked")].map((b) => b.value);
+
+  function updateCeiling() {
+    const chosen = new Set(ticked());
+    const total = analysis.keywords.reduce((sum, k) => sum + weight(k), 0);
+    const have = analysis.keywords.reduce((sum, k) => sum + (k.found || chosen.has(k.term) ? weight(k) : 0), 0);
+    $("ceiling").textContent =
+      `Upper limit with your ticked skills: ${Math.round((60 * have) / total + 40)} / 100 ` +
+      "(also depends on the AI rating of your experience).";
+  }
+
+  function showAnalysis(data) {
+    analysis = data;
+    built = false;
+    $("now").textContent = `${data.before.score} / 100`;
+    $("now-meter").value = data.before.score;
+    const missing = data.keywords.filter((k) => !k.found);
+    const list = $("missing-list");
+    list.replaceChildren(...(missing.length ? missing.map((k) => {
+      const label = document.createElement("label");
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.value = k.term;
+      box.addEventListener("change", updateCeiling);
+      const text = document.createElement("span");
+      text.textContent = `${k.term} (${k.importance === "required" ? "required" : "nice to have"})`;
+      label.append(box, text);
+      return label;
+    }) : [Object.assign(document.createElement("p"), { textContent: "None. Every keyword was found." })]));
+    updateCeiling();
+    $("build").textContent = "Build optimized one-page CV";
+    $("results").hidden = true;
+    $("analysis").hidden = false;
+    $("analysis").scrollIntoView({ behavior: "smooth" });
+  }
+
   function showResults(data) {
     const { before, after } = data;
     for (const [name, report] of [["before", before], ["after", after]]) {
@@ -144,7 +249,14 @@
     $("verdict").textContent = after.score > data.target
       ? "Your optimized CV scores above 80."
       : `Scored ${after.score}, not above 80. Nothing was invented to close the gap. ` +
-        `With the experience shown, the highest possible score is ${data.ceiling}.`;
+        `With the skills you ticked, the upper limit is ${data.ceiling}. Tick more skills you ` +
+        "really have, or add details above, then rebuild.";
+    const engine = $("engine");
+    const pages = `${data.pages} page${data.pages === 1 ? "" : "s"}`;
+    engine.textContent = data.engine === "latex"
+      ? `Built with LaTeX (pdfLaTeX) · ${pages}`
+      : `Simple fallback PDF, not LaTeX · ${pages}`;
+    engine.classList.toggle("warn", data.engine !== "latex" || data.pages > 1);
     fill("missing-required", before.missing_required);
     fill("missing-preferred", before.missing_preferred);
     fill("still-missing", [...after.missing_required, ...after.missing_preferred]);
@@ -169,48 +281,30 @@
     $("results").scrollIntoView({ behavior: "smooth" });
   }
 
-  async function request(url, options) {
-    const response = await fetch(url, options);
-    // A platform timeout or size error is not JSON.
-    const data = await response.json().catch(() => null);
-    if (!response.ok || !data) {
-      throw new Error(data?.error || `The server could not finish (error ${response.status}). Please try again.`);
-    }
-    return data;
-  }
-
   $("form").addEventListener("submit", async (event) => {
     event.preventDefault();
-    const file = $("cv").files[0];
-    if (file.size > 4_000_000) return showStatus("The PDF is larger than 4 MB.", true);
-
+    if ($("cv").files[0].size > 4_000_000) return showStatus("The PDF is larger than 4 MB.", true);
     const body = new FormData($("form"));
-    const button = $("submit");
-    button.disabled = true;
+    $("analysis").hidden = true;
     $("results").hidden = true;
-    const started = Date.now();
-    let stage = "Step 1 of 2: reading and scoring your CV.";
-    const tick = () => showStatus(`${stage} (${Math.round((Date.now() - started) / 1000)}s)`);
-    tick();
-    const timer = setInterval(tick, 1000);
-    try {
-      const first = await request("/api/analyze", { method: "POST", body });
-      stage = `Your current score is ${first.before.score} / 100. Step 2 of 2: rewriting your CV.`;
-      tick();
-      const data = await request("/api/optimize", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ state: first.state, details: $("details").value }),
-      });
-      showStatus("");
+    const data = await run($("submit"), "Reading and scoring your CV.",
+      () => request("/api/analyze", { method: "POST", body }));
+    if (data) showAnalysis(data);
+  });
+
+  $("build").addEventListener("click", async () => {
+    const payload = JSON.stringify({
+      state: analysis.state, details: $("details").value, confirmed: ticked(),
+    });
+    const data = await run($("build"),
+      "Rewriting your CV and building the LaTeX PDF. This can take a minute or two.",
+      () => request("/api/optimize", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: payload,
+      }));
+    if (data) {
+      built = true;
+      $("build").textContent = "Rebuild with these changes";
       showResults(data);
-    } catch (error) {
-      const message = error instanceof TypeError
-        ? "Network problem. Check your connection and try again." : error.message;
-      showStatus(`${stage} Failed: ${message}`, true);
-    } finally {
-      clearInterval(timer);
-      button.disabled = false;
     }
   });
 </script>
